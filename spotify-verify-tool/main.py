@@ -42,6 +42,25 @@ SHEERID_API_URL = "https://services.sheerid.com/rest/v2"
 MIN_DELAY = 300
 MAX_DELAY = 800
 
+# ============ BROWSER HEADERS ============
+HEADERS = {
+    "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/139.0.0.0 Safari/537.36",
+    "Accept": "application/json, text/plain, */*",
+    "Accept-Language": "en-US,en;q=0.9",
+    "Accept-Encoding": "gzip, deflate, br, zstd",
+    "Origin": "https://services.sheerid.com",
+    "Referer": "https://services.sheerid.com/",
+    "Sec-CH-UA": '"Not A(Brand";v="8", "Chromium";v="139", "Google Chrome";v="139"',
+    "Sec-CH-UA-Mobile": "?0",
+    "Sec-CH-UA-Platform": '"Linux"',
+    "Sec-Fetch-Dest": "empty",
+    "Sec-Fetch-Mode": "cors",
+    "Sec-Fetch-Site": "same-origin",
+    "Connection": "keep-alive",
+    "DNT": "1",
+    "Upgrade-Insecure-Requests": "1",
+}
+
 
 # ============ STATS TRACKING ============
 class Stats:
@@ -344,13 +363,14 @@ class SpotifyVerifier:
         self.fingerprint = generate_fingerprint()
         
         # Configure proxy if provided
-        proxies = None
+        proxy_url = None
         if proxy:
             if not proxy.startswith("http"):
-                proxy = f"http://{proxy}"
-            proxies = {"all://": proxy}
-        
-        self.client = httpx.Client(timeout=30, proxies=proxies)
+                proxy_url = f"http://{proxy}"
+            else:
+                proxy_url = proxy
+
+        self.client = httpx.Client(timeout=30, proxy=proxy_url, headers=HEADERS)
         self.org = None
     
     def __del__(self):
@@ -365,8 +385,11 @@ class SpotifyVerifier:
     def _request(self, method: str, endpoint: str, body: Dict = None) -> Tuple[Dict, int]:
         random_delay()
         try:
-            resp = self.client.request(method, f"{SHEERID_API_URL}{endpoint}", 
-                                       json=body, headers={"Content-Type": "application/json"})
+            req_headers = dict(HEADERS)
+            if body is not None:
+                req_headers["Content-Type"] = "application/json"
+            resp = self.client.request(method, f"{SHEERID_API_URL}{endpoint}",
+                                       json=body, headers=req_headers)
             return resp.json() if resp.text else {}, resp.status_code
         except Exception as e:
             raise Exception(f"Request failed: {e}")
@@ -383,15 +406,20 @@ class SpotifyVerifier:
     def _request(self, method: str, endpoint: str, body: Dict = None) -> Tuple[Dict, int]:
         random_delay()
         try:
-            resp = self.client.request(method, f"{SHEERID_API_URL}{endpoint}", 
-                                       json=body, headers={"Content-Type": "application/json"})
+            req_headers = dict(HEADERS)
+            if body is not None:
+                req_headers["Content-Type"] = "application/json"
+            resp = self.client.request(method, f"{SHEERID_API_URL}{endpoint}",
+                                       json=body, headers=req_headers)
             return resp.json() if resp.text else {}, resp.status_code
         except Exception as e:
             raise Exception(f"Request failed: {e}")
     
     def _upload_s3(self, url: str, data: bytes) -> bool:
         try:
-            resp = self.client.put(url, content=data, headers={"Content-Type": "image/png"}, timeout=60)
+            req_headers = dict(HEADERS)
+            req_headers["Content-Type"] = "image/png"
+            resp = self.client.put(url, content=data, headers=req_headers, timeout=60)
             return 200 <= resp.status_code < 300
         except:
             return False

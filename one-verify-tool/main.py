@@ -1,614 +1,338 @@
 """
-Google One (Gemini) Student Verification Tool
+Google One (Gemini) Student Verification Tool - PLATINUM EDITION
 SheerID Student Verification for Google One AI Premium
 
-Enhanced with:
-- Success rate tracking per organization
-- Weighted university selection
-- Retry with exponential backoff
-- Rate limiting avoidance
+⚠️  IMPORTANT NOTICE (Jan 2026):
+Google has changed Gemini student verification to US-ONLY for new sign-ups.
+Users from other countries may experience high failure rates.
+
+Enhanced with PLATINUM features:
+- curl_cffi TLS fingerprint spoofing (Chrome 131) - bypasses ThreatMetrix + IPQS
+- Browser-grade headers with NewRelic tracking
+- Session warming to lower Turnstile risk score
+- Photorealistic document generation (JPEG artifacts, noise, glitch effects)
+- Faker-based student profile generation
+- Curated university rotation
+- Zero-cost Turnstile solver (Playwright Stealth)
+- 2captcha API integration (paid fallback)
+- Telegram bot interface with ASCII UI
+- Full request/response logging with PII redaction
+
+Requirements:
+- curl_cffi: pip install curl_cffi (CRITICAL for TLS spoofing)
+- playwright + playwright-stealth: for Turnstile solving
+- pyTelegramBotAPI or python-telegram-bot: for Telegram bot
+- faker: pip install faker
+- numpy: pip install numpy
+- pillow: pip install Pillow
 
 Author: ThanhNguyxn
+WARNING: This tool automates third-party verification. Use at your own risk.
+SheerID may block accounts that exhibit automated behavior.
 """
 
 import os
-import re
 import sys
-import json
-import time
-import random
-import hashlib
-from pathlib import Path
-from io import BytesIO
-from typing import Dict, Optional, Tuple
-from functools import wraps
+import argparse
 
+# Add parent directory to path for imports
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+# Import Platinum modules
 try:
-    import httpx
+    import config
+    HAS_CONFIG = True
 except ImportError:
-    print("❌ Error: httpx required. Install: pip install httpx")
-    sys.exit(1)
+    HAS_CONFIG = False
+    print("[WARN] config.py not found - using defaults")
 
 try:
+    import anti_detect
+    HAS_ANTI_DETECT = True
+    print("[INFO] Anti-detection module loaded")
+except ImportError:
+    HAS_ANTI_DETECT = False
+    print("[WARN] anti_detect.py not found - detection risk is HIGH")
+
+try:
+    import sheerid_api
+    HAS_API = True
+except ImportError:
+    HAS_API = False
+    print("[WARN] sheerid_api.py not found")
+
+try:
+    import student_generator
+    HAS_STUDENT_GEN = True
+except ImportError:
+    HAS_STUDENT_GEN = False
+    print("[WARN] student_generator.py not found")
+
+try:
+    import doc_generator
+    HAS_DOC_GEN = True
+except ImportError:
+    HAS_DOC_GEN = False
+    print("[WARN] doc_generator.py not found")
+
+try:
+    import universities
+    HAS_UNIVERSITIES = True
+except ImportError:
+    HAS_UNIVERSITIES = False
+    print("[WARN] universities.py not found")
+
+try:
+    import telegram_bot
+    HAS_TELEGRAM = True
+except ImportError:
+    HAS_TELEGRAM = False
+    print("[WARN] telegram_bot.py not found")
+
+
+# =====================================================================
+# FALLBACK UTILITIES (if modules not available)
+# =====================================================================
+
+if not HAS_STUDENT_GEN:
+    import random
+    from datetime import datetime, timedelta
+
+    FIRST_NAMES = ["James", "John", "Robert", "Michael", "William", "David", "Richard",
+                   "Mary", "Patricia", "Jennifer", "Linda", "Elizabeth", "Susan",
+                   "Emma", "Olivia", "Ava", "Isabella", "Sophia"]
+    LAST_NAMES = ["Smith", "Johnson", "Williams", "Brown", "Jones", "Garcia",
+                  "Miller", "Davis", "Rodriguez", "Martinez", "Hernandez", "Lopez"]
+
+    def generate_student_profile(university=None):
+        first = random.choice(FIRST_NAMES)
+        last = random.choice(LAST_NAMES)
+        age = random.randint(18, 24)
+        dob_date = datetime.now() - timedelta(days=age * 365 + random.randint(0, 364))
+        birth_date = dob_date.strftime("%Y-%m-%d")
+        domain = university.get("domain", "edu") if university else "edu"
+        digits = "".join([str(random.randint(0, 9)) for _ in range(3)])
+        email = f"{first.lower()}.{last.lower()}{digits}@{domain}"
+        return {
+            "firstName": first,
+            "lastName": last,
+            "birthDate": birth_date,
+            "email": email,
+            "organization": university or {"id": 2565, "name": "Pennsylvania State University", "domain": "psu.edu", "idExtended": "2565"},
+            "metadata": {"locale": "en-US"},
+            "display_info": {"full_name": f"{first} {last}", "age": age, "university": (university or {}).get("name", "Unknown")}
+        }
+
+if not HAS_DOC_GEN:
+    import random
+    import time
+    from io import BytesIO
     from PIL import Image, ImageDraw, ImageFont
-except ImportError:
-    print("❌ Error: Pillow required. Install: pip install Pillow")
-    sys.exit(1)
 
-
-# ============ CONFIG ============
-PROGRAM_ID = "67c8c14f5f17a83b745e3f82"
-SHEERID_API_URL = "https://services.sheerid.com/rest/v2"
-MIN_DELAY = 300
-MAX_DELAY = 800
-
-
-# ============ STATS TRACKING ============
-class Stats:
-    """Track success rates by organization"""
-    
-    def __init__(self):
-        self.file = Path(__file__).parent / "stats.json"
-        self.data = self._load()
-    
-    def _load(self) -> Dict:
-        if self.file.exists():
-            try:
-                return json.loads(self.file.read_text())
-            except:
-                pass
-        return {"total": 0, "success": 0, "failed": 0, "orgs": {}}
-    
-    def _save(self):
-        self.file.write_text(json.dumps(self.data, indent=2))
-    
-    def record(self, org: str, success: bool):
-        self.data["total"] += 1
-        self.data["success" if success else "failed"] += 1
-        
-        if org not in self.data["orgs"]:
-            self.data["orgs"][org] = {"success": 0, "failed": 0}
-        self.data["orgs"][org]["success" if success else "failed"] += 1
-        self._save()
-    
-    def get_rate(self, org: str = None) -> float:
-        if org:
-            o = self.data["orgs"].get(org, {})
-            total = o.get("success", 0) + o.get("failed", 0)
-            return o.get("success", 0) / total * 100 if total else 50
-        return self.data["success"] / self.data["total"] * 100 if self.data["total"] else 0
-    
-    def print_stats(self):
-        print(f"\n📊 Statistics:")
-        print(f"   Total: {self.data['total']} | ✅ {self.data['success']} | ❌ {self.data['failed']}")
-        if self.data["total"]:
-            print(f"   Success Rate: {self.get_rate():.1f}%")
-
-
-stats = Stats()
-
-
-# ============ UNIVERSITIES WITH WEIGHTS ============
-# NOTE: As of Jan 2026, new Gemini student sign-ups are US-ONLY
-# Other countries may work for existing users but new sign-ups restricted
-
-UNIVERSITIES = [
-    # =========== USA - HIGH PRIORITY ===========
-    # These have highest success rates for new sign-ups
-    {"id": 2565, "name": "Pennsylvania State University-Main Campus", "domain": "psu.edu", "weight": 100},
-    {"id": 3499, "name": "University of California, Los Angeles", "domain": "ucla.edu", "weight": 98},
-    {"id": 3491, "name": "University of California, Berkeley", "domain": "berkeley.edu", "weight": 97},
-    {"id": 1953, "name": "Massachusetts Institute of Technology", "domain": "mit.edu", "weight": 95},
-    {"id": 3113, "name": "Stanford University", "domain": "stanford.edu", "weight": 95},
-    {"id": 2285, "name": "New York University", "domain": "nyu.edu", "weight": 96},
-    {"id": 1426, "name": "Harvard University", "domain": "harvard.edu", "weight": 92},
-    {"id": 590759, "name": "Yale University", "domain": "yale.edu", "weight": 90},
-    {"id": 2626, "name": "Princeton University", "domain": "princeton.edu", "weight": 90},
-    {"id": 698, "name": "Columbia University", "domain": "columbia.edu", "weight": 92},
-    {"id": 3508, "name": "University of Chicago", "domain": "uchicago.edu", "weight": 88},
-    {"id": 943, "name": "Duke University", "domain": "duke.edu", "weight": 88},
-    {"id": 751, "name": "Cornell University", "domain": "cornell.edu", "weight": 90},
-    {"id": 2420, "name": "Northwestern University", "domain": "northwestern.edu", "weight": 88},
-    # More US Universities
-    {"id": 3568, "name": "University of Michigan", "domain": "umich.edu", "weight": 95},
-    {"id": 3686, "name": "University of Texas at Austin", "domain": "utexas.edu", "weight": 94},
-    {"id": 1217, "name": "Georgia Institute of Technology", "domain": "gatech.edu", "weight": 93},
-    {"id": 602, "name": "Carnegie Mellon University", "domain": "cmu.edu", "weight": 92},
-    {"id": 3477, "name": "University of California, San Diego", "domain": "ucsd.edu", "weight": 93},
-    {"id": 3600, "name": "University of North Carolina at Chapel Hill", "domain": "unc.edu", "weight": 90},
-    {"id": 3645, "name": "University of Southern California", "domain": "usc.edu", "weight": 91},
-    {"id": 3629, "name": "University of Pennsylvania", "domain": "upenn.edu", "weight": 90},
-    {"id": 1603, "name": "Indiana University Bloomington", "domain": "iu.edu", "weight": 88},
-    {"id": 2506, "name": "Ohio State University", "domain": "osu.edu", "weight": 90},
-    {"id": 2700, "name": "Purdue University", "domain": "purdue.edu", "weight": 89},
-    {"id": 3761, "name": "University of Washington", "domain": "uw.edu", "weight": 90},
-    {"id": 3770, "name": "University of Wisconsin-Madison", "domain": "wisc.edu", "weight": 88},
-    {"id": 3562, "name": "University of Maryland", "domain": "umd.edu", "weight": 87},
-    {"id": 519, "name": "Boston University", "domain": "bu.edu", "weight": 86},
-    {"id": 378, "name": "Arizona State University", "domain": "asu.edu", "weight": 92},
-    {"id": 3521, "name": "University of Florida", "domain": "ufl.edu", "weight": 90},
-    {"id": 3535, "name": "University of Illinois at Urbana-Champaign", "domain": "illinois.edu", "weight": 91},
-    {"id": 3557, "name": "University of Minnesota Twin Cities", "domain": "umn.edu", "weight": 88},
-    {"id": 3483, "name": "University of California, Davis", "domain": "ucdavis.edu", "weight": 89},
-    {"id": 3487, "name": "University of California, Irvine", "domain": "uci.edu", "weight": 88},
-    {"id": 3502, "name": "University of California, Santa Barbara", "domain": "ucsb.edu", "weight": 87},
-    # Community Colleges (may have higher success)
-    {"id": 2874, "name": "Santa Monica College", "domain": "smc.edu", "weight": 85},
-    {"id": 2350, "name": "Northern Virginia Community College", "domain": "nvcc.edu", "weight": 84},
-    
-    # =========== OTHER COUNTRIES (Lower priority - may not work for new sign-ups) ===========
-    # Canada
-    {"id": 328355, "name": "University of Toronto", "domain": "utoronto.ca", "weight": 40},
-    {"id": 328315, "name": "University of British Columbia", "domain": "ubc.ca", "weight": 38},
-    # UK
-    {"id": 273409, "name": "University of Oxford", "domain": "ox.ac.uk", "weight": 35},
-    {"id": 273378, "name": "University of Cambridge", "domain": "cam.ac.uk", "weight": 35},
-    # India (likely blocked for new sign-ups)
-    {"id": 10007277, "name": "Indian Institute of Technology Delhi", "domain": "iitd.ac.in", "weight": 20},
-    {"id": 3819983, "name": "University of Mumbai", "domain": "mu.ac.in", "weight": 15},
-    # Australia
-    {"id": 345301, "name": "The University of Melbourne", "domain": "unimelb.edu.au", "weight": 30},
-    {"id": 345303, "name": "The University of Sydney", "domain": "sydney.edu.au", "weight": 28},
-]
-
-
-
-
-
-
-def select_university() -> Dict:
-    """Weighted random selection based on success rates"""
-    weights = []
-    for uni in UNIVERSITIES:
-        weight = uni["weight"] * (stats.get_rate(uni["name"]) / 50)
-        weights.append(max(1, weight))
-    
-    total = sum(weights)
-    r = random.uniform(0, total)
-    
-    cumulative = 0
-    for uni, weight in zip(UNIVERSITIES, weights):
-        cumulative += weight
-        if r <= cumulative:
-            return {**uni, "idExtended": str(uni["id"])}
-    return {**UNIVERSITIES[0], "idExtended": str(UNIVERSITIES[0]["id"])}
-
-
-# ============ UTILITIES ============
-FIRST_NAMES = [
-    "James", "John", "Robert", "Michael", "William", "David", "Richard", "Joseph",
-    "Thomas", "Christopher", "Charles", "Daniel", "Matthew", "Anthony", "Mark",
-    "Donald", "Steven", "Andrew", "Paul", "Joshua", "Kenneth", "Kevin", "Brian",
-    "George", "Timothy", "Ronald", "Edward", "Jason", "Jeffrey", "Ryan",
-    "Mary", "Patricia", "Jennifer", "Linda", "Barbara", "Elizabeth", "Susan",
-    "Jessica", "Sarah", "Karen", "Lisa", "Nancy", "Betty", "Margaret", "Sandra",
-    "Ashley", "Kimberly", "Emily", "Donna", "Michelle", "Dorothy", "Carol",
-    "Amanda", "Melissa", "Deborah", "Stephanie", "Rebecca", "Sharon", "Laura",
-    "Emma", "Olivia", "Ava", "Isabella", "Sophia", "Mia", "Charlotte", "Amelia"
-]
-LAST_NAMES = [
-    "Smith", "Johnson", "Williams", "Brown", "Jones", "Garcia", "Miller", "Davis",
-    "Rodriguez", "Martinez", "Hernandez", "Lopez", "Gonzalez", "Wilson", "Anderson",
-    "Thomas", "Taylor", "Moore", "Jackson", "Martin", "Lee", "Perez", "Thompson",
-    "White", "Harris", "Sanchez", "Clark", "Ramirez", "Lewis", "Robinson", "Walker",
-    "Young", "Allen", "King", "Wright", "Scott", "Torres", "Nguyen", "Hill",
-    "Flores", "Green", "Adams", "Nelson", "Baker", "Hall", "Rivera", "Campbell",
-    "Mitchell", "Carter", "Roberts", "Turner", "Phillips", "Evans", "Parker", "Edwards"
-]
-
-
-def random_delay():
-    time.sleep(random.randint(MIN_DELAY, MAX_DELAY) / 1000)
-
-
-def generate_fingerprint() -> str:
-    """Generate realistic browser fingerprint to avoid fraud detection"""
-    # Realistic screen resolutions
-    resolutions = ["1920x1080", "1366x768", "1536x864", "1440x900", "1280x720", "2560x1440"]
-    # Common timezones
-    timezones = [-8, -7, -6, -5, -4, 0, 1, 2, 3, 5.5, 8, 9, 10]
-    # Common languages
-    languages = ["en-US", "en-GB", "en-CA", "en-AU", "es-ES", "fr-FR", "de-DE", "pt-BR"]
-    # Common platforms
-    platforms = ["Win32", "MacIntel", "Linux x86_64"]
-    # Browser vendors
-    vendors = ["Google Inc.", "Apple Computer, Inc.", ""]
-    
-    components = [
-        str(int(time.time() * 1000)),
-        str(random.random()),
-        random.choice(resolutions),
-        str(random.choice(timezones)),
-        random.choice(languages),
-        random.choice(platforms),
-        random.choice(vendors),
-        str(random.randint(1, 16)),  # hardware concurrency (CPU cores)
-        str(random.randint(2, 32)),  # device memory GB
-        str(random.randint(0, 1)),   # touch support
-    ]
-    return hashlib.md5("|".join(components).encode()).hexdigest()
-
-
-def generate_name() -> Tuple[str, str]:
-    return random.choice(FIRST_NAMES), random.choice(LAST_NAMES)
-
-
-def generate_email(first: str, last: str, domain: str) -> str:
-    patterns = [
-        f"{first[0].lower()}{last.lower()}{random.randint(100, 999)}",
-        f"{first.lower()}.{last.lower()}{random.randint(10, 99)}",
-        f"{last.lower()}{first[0].lower()}{random.randint(100, 999)}"
-    ]
-    return f"{random.choice(patterns)}@{domain}"
-
-
-def generate_birth_date() -> str:
-    year = random.randint(2000, 2006)
-    month = random.randint(1, 12)
-    day = random.randint(1, 28)
-    return f"{year}-{month:02d}-{day:02d}"
-
-
-# ============ DOCUMENT GENERATOR ============
-# ============ DOCUMENT GENERATOR ============
-def generate_transcript(first: str, last: str, school: str, dob: str) -> bytes:
-    """Generate fake academic transcript (higher success rate)"""
-    w, h = 850, 1100
-    img = Image.new("RGB", (w, h), (255, 255, 255))
-    draw = ImageDraw.Draw(img)
-    
-    try:
-        font_header = ImageFont.truetype("arial.ttf", 32)
-        font_title = ImageFont.truetype("arial.ttf", 24)
-        font_text = ImageFont.truetype("arial.ttf", 16)
-        font_bold = ImageFont.truetype("arialbd.ttf", 16)
-    except:
-        font_header = font_title = font_text = font_bold = ImageFont.load_default()
-    
-    # 1. Header
-    draw.text((w//2, 50), school.upper(), fill=(0, 0, 0), font=font_header, anchor="mm")
-    draw.text((w//2, 90), "OFFICIAL ACADEMIC TRANSCRIPT", fill=(50, 50, 50), font=font_title, anchor="mm")
-    draw.line([(50, 110), (w-50, 110)], fill=(0, 0, 0), width=2)
-    
-    # 2. Student Info
-    y = 150
-    draw.text((50, y), f"Student Name: {first} {last}", fill=(0, 0, 0), font=font_bold)
-    draw.text((w-300, y), f"Student ID: {random.randint(10000000, 99999999)}", fill=(0, 0, 0), font=font_text)
-    y += 30
-    draw.text((50, y), f"Date of Birth: {dob}", fill=(0, 0, 0), font=font_text)
-    draw.text((w-300, y), f"Date Issued: {time.strftime('%Y-%m-%d')}", fill=(0, 0, 0), font=font_text)
-    y += 40
-    
-    # 3. Current Enrollment Status
-    draw.rectangle([(50, y), (w-50, y+40)], fill=(240, 240, 240))
-    draw.text((w//2, y+20), "CURRENT STATUS: ENROLLED (SPRING 2025)", fill=(0, 100, 0), font=font_bold, anchor="mm")
-    y += 70
-    
-    # 4. Courses
-    courses = [
-        ("CS 101", "Intro to Computer Science", "4.0", "A"),
-        ("MATH 201", "Calculus I", "3.0", "A-"),
-        ("ENG 102", "Academic Writing", "3.0", "B+"),
-        ("PHYS 150", "Physics for Engineers", "4.0", "A"),
-        ("HIST 110", "World History", "3.0", "A")
-    ]
-    
-    # Table Header
-    draw.text((50, y), "Course Code", font=font_bold, fill=(0,0,0))
-    draw.text((200, y), "Course Title", font=font_bold, fill=(0,0,0))
-    draw.text((600, y), "Credits", font=font_bold, fill=(0,0,0))
-    draw.text((700, y), "Grade", font=font_bold, fill=(0,0,0))
-    y += 20
-    draw.line([(50, y), (w-50, y)], fill=(0, 0, 0), width=1)
-    y += 20
-    
-    for code, title, cred, grade in courses:
-        draw.text((50, y), code, font=font_text, fill=(0,0,0))
-        draw.text((200, y), title, font=font_text, fill=(0,0,0))
-        draw.text((600, y), cred, font=font_text, fill=(0,0,0))
-        draw.text((700, y), grade, font=font_text, fill=(0,0,0))
-        y += 30
-    
-    y += 20
-    draw.line([(50, y), (w-50, y)], fill=(0, 0, 0), width=1)
-    y += 30
-    
-    # 5. Summary
-    draw.text((50, y), "Cumulative GPA: 3.85", font=font_bold, fill=(0,0,0))
-    draw.text((w-300, y), "Academic Standing: Good", font=font_bold, fill=(0,0,0))
-    
-    # 6. Watermark / Footer
-    draw.text((w//2, h-50), "This document is electronically generated and valid without signature.", fill=(100, 100, 100), font=font_text, anchor="mm")
-    
-    buf = BytesIO()
-    img.save(buf, format="PNG")
-    return buf.getvalue()
-
-def generate_student_id(first: str, last: str, school: str) -> bytes:
-    """Generate fake student ID card (Improved)"""
-    w, h = 650, 400
-    # Randomize background color slightly
-    bg_color = (random.randint(240, 255), random.randint(240, 255), random.randint(240, 255))
-    img = Image.new("RGB", (w, h), bg_color)
-    draw = ImageDraw.Draw(img)
-    
-    try:
-        font_lg = ImageFont.truetype("arial.ttf", 26)
-        font_md = ImageFont.truetype("arial.ttf", 18)
-        font_sm = ImageFont.truetype("arial.ttf", 14)
-        font_bold = ImageFont.truetype("arialbd.ttf", 20)
-    except:
-        font_lg = font_md = font_sm = font_bold = ImageFont.load_default()
-    
-    # Header color based on school name hash to be consistent but varied
-    header_color = (random.randint(0, 50), random.randint(0, 50), random.randint(50, 150))
-    
-    draw.rectangle([(0, 0), (w, 80)], fill=header_color)
-    draw.text((w//2, 40), school.upper(), fill=(255, 255, 255), font=font_lg, anchor="mm")
-    
-    # Photo placeholder
-    draw.rectangle([(30, 100), (160, 280)], outline=(100, 100, 100), width=2, fill=(220, 220, 220))
-    draw.text((95, 190), "PHOTO", fill=(150, 150, 150), font=font_md, anchor="mm")
-    
-    # Info
-    x_info = 190
-    y = 110
-    draw.text((x_info, y), f"{first} {last}", fill=(0, 0, 0), font=font_bold)
-    y += 40
-    draw.text((x_info, y), "Student ID:", fill=(100, 100, 100), font=font_sm)
-    draw.text((x_info + 80, y), str(random.randint(10000000, 99999999)), fill=(0, 0, 0), font=font_md)
-    y += 30
-    draw.text((x_info, y), "Role:", fill=(100, 100, 100), font=font_sm)
-    draw.text((x_info + 80, y), "Student", fill=(0, 0, 0), font=font_md)
-    y += 30
-    draw.text((x_info, y), "Valid Thru:", fill=(100, 100, 100), font=font_sm)
-    draw.text((x_info + 80, y), f"05/{int(time.strftime('%Y'))+1}", fill=(0, 0, 0), font=font_md)
-    
-    # Barcode strip
-    draw.rectangle([(0, 320), (w, 380)], fill=(255, 255, 255))
-    for i in range(40):
-        x = 50 + i * 14
-        if random.random() > 0.3:
-            draw.rectangle([(x, 330), (x+8, 370)], fill=(0, 0, 0))
-            
-    buf = BytesIO()
-    img.save(buf, format="PNG")
-    return buf.getvalue()
-
-
-# ============ VERIFIER ============
-class GeminiVerifier:
-    """Gemini Student Verification with enhanced features"""
-    
-    def __init__(self, url: str, proxy: str = None):
-        self.url = url
-        self.vid = self._parse_id(url)
-        self.fingerprint = generate_fingerprint()
-        
-        # Configure proxy if provided
-        proxies = None
-        if proxy:
-            if not proxy.startswith("http"):
-                proxy = f"http://{proxy}"
-            proxies = {"all://": proxy}
-        
-        self.client = httpx.Client(timeout=30, proxies=proxies)
-        self.org = None
-    
-    def __del__(self):
-        if hasattr(self, "client"):
-            self.client.close()
-    
-    @staticmethod
-    def _parse_id(url: str) -> Optional[str]:
-        match = re.search(r"verificationId=([a-f0-9]+)", url, re.IGNORECASE)
-        return match.group(1) if match else None
-    
-    def _request(self, method: str, endpoint: str, body: Dict = None) -> Tuple[Dict, int]:
-        random_delay()
+    def generate_transcript(first, last, dob, school):
+        w, h = 850, 1100
+        img = Image.new("RGB", (w, h), (255, 255, 255))
+        draw = ImageDraw.Draw(img)
         try:
-            resp = self.client.request(method, f"{SHEERID_API_URL}{endpoint}", 
-                                       json=body, headers={"Content-Type": "application/json"})
-            return resp.json() if resp.text else {}, resp.status_code
-        except Exception as e:
-            raise Exception(f"Request failed: {e}")
-    
-    def _upload_s3(self, url: str, data: bytes) -> bool:
-        try:
-            resp = self.client.put(url, content=data, headers={"Content-Type": "image/png"}, timeout=60)
-            return 200 <= resp.status_code < 300
+            font = ImageFont.truetype("arial.ttf", 16)
+            font_bold = ImageFont.truetype("arialbd.ttf", 16)
         except:
-            return False
-    
-    def check_link(self) -> Dict:
-        """Check if verification link is valid"""
-        if not self.vid:
-            return {"valid": False, "error": "Invalid URL"}
-        
-        data, status = self._request("GET", f"/verification/{self.vid}")
-        if status != 200:
-            return {"valid": False, "error": f"HTTP {status}"}
-        
-        step = data.get("currentStep", "")
-        # Accept multiple valid steps - handle re-upload after rejection
-        valid_steps = ["collectStudentPersonalInfo", "docUpload", "sso"]
-        if step in valid_steps:
-            return {"valid": True, "step": step}
-        elif step == "success":
-            return {"valid": False, "error": "Already verified"}
-        elif step == "pending":
-            return {"valid": False, "error": "Already pending review"}
-        return {"valid": False, "error": f"Invalid step: {step}"}
-    
-    def verify(self) -> Dict:
-        """Run full verification"""
-        if not self.vid:
-            return {"success": False, "error": "Invalid verification URL"}
-        
+            font = font_bold = ImageFont.load_default()
+        draw.text((w // 2, 50), school.upper(), fill=(0, 0, 0), font=font, anchor="mm")
+        draw.text((w // 2, 90), "OFFICIAL ACADEMIC TRANSCRIPT", fill=(50, 50, 50), font=font, anchor="mm")
+        draw.text((50, 150), f"Student Name: {first} {last}", fill=(0, 0, 0), font=font_bold)
+        draw.text((w - 300, 150), f"Student ID: {random.randint(10000000, 99999999)}", fill=(0, 0, 0), font=font)
+        draw.text((50, 180), f"Date of Birth: {dob}", fill=(0, 0, 0), font=font)
+        draw.text((50, 210), "CURRENT STATUS: ENROLLED", fill=(0, 100, 0), font=font_bold)
+        buf = BytesIO()
+        img.save(buf, format="PNG")
+        return buf.getvalue()
+
+    def generate_student_id(first, last, school):
+        w, h = 650, 400
+        img = Image.new("RGB", (w, h), (245, 245, 245))
+        draw = ImageDraw.Draw(img)
         try:
-            # Check current step first
-            check_data, check_status = self._request("GET", f"/verification/{self.vid}")
-            current_step = check_data.get("currentStep", "") if check_status == 200 else ""
-            
-            # Generate info
-            first, last = generate_name()
-            self.org = select_university()
-            email = generate_email(first, last, self.org["domain"])
-            dob = generate_birth_date()
-            
-            print(f"\n   🎓 Student: {first} {last}")
-            print(f"   📧 Email: {email}")
-            print(f"   🏫 School: {self.org['name']}")
-            print(f"   🎂 DOB: {dob}")
-            print(f"   🔑 ID: {self.vid[:20]}...")
-            print(f"   📍 Starting step: {current_step}")
-            
-            # Step 1: Generate document
-            doc_type = "transcript" if random.random() < 0.7 else "id_card"
-            if doc_type == "transcript":
-                print("\n   ▶ Step 1/3: Generating academic transcript...")
-                doc = generate_transcript(first, last, self.org["name"], dob)
-                filename = "transcript.png"
-            else:
-                print("\n   ▶ Step 1/3: Generating student ID...")
-                doc = generate_student_id(first, last, self.org["name"])
-                filename = "student_card.png"
-            print(f"     📄 Size: {len(doc)/1024:.1f} KB")
-            
-            # Step 2: Submit info (skip if already past this step)
-            if current_step == "collectStudentPersonalInfo":
-                print("   ▶ Step 2/3: Submitting student info...")
-                body = {
-                    "firstName": first, "lastName": last, "birthDate": dob,
-                    "email": email, "phoneNumber": "",
-                    "organization": {"id": self.org["id"], "idExtended": self.org["idExtended"], 
-                                    "name": self.org["name"]},
-                    "deviceFingerprintHash": self.fingerprint,
-                    "locale": "en-US",
-                    "metadata": {
-                        "marketConsentValue": False,
-                        "verificationId": self.vid,
-                        "refererUrl": f"https://services.sheerid.com/verify/{PROGRAM_ID}/?verificationId={self.vid}",
-                        "flags": '{"collect-info-step-email-first":"default","doc-upload-considerations":"default","doc-upload-may24":"default","doc-upload-redesign-use-legacy-message-keys":false,"docUpload-assertion-checklist":"default","font-size":"default","include-cvec-field-france-student":"not-labeled-optional"}',
-                        "submissionOptIn": "By submitting the personal information above, I acknowledge that my personal information is being collected under the privacy policy of the business from which I am seeking a discount"
-                    }
-                }
-                
-                data, status = self._request("POST", f"/verification/{self.vid}/step/collectStudentPersonalInfo", body)
-                
-                if status != 200:
-                    stats.record(self.org["name"], False)
-                    return {"success": False, "error": f"Submit failed: {status}"}
-                
-                if data.get("currentStep") == "error":
-                    stats.record(self.org["name"], False)
-                    return {"success": False, "error": f"Error: {data.get('errorIds', [])}"}
-                
-                print(f"     📍 Current step: {data.get('currentStep')}")
-                current_step = data.get("currentStep", "")
-            elif current_step in ["docUpload", "sso"]:
-                print("   ▶ Step 2/3: Skipping (already past info submission)...")
-            else:
-                print(f"   ▶ Step 2/3: Unknown step '{current_step}', attempting to continue...")
-            
-            # Step 3: Skip SSO if needed (PastKing logic)
-            if current_step in ["sso", "collectStudentPersonalInfo"]:
-                print("   ▶ Step 3/4: Skipping SSO...")
-                self._request("DELETE", f"/verification/{self.vid}/step/sso")
-            
-            # Step 4: Upload document
-            print("   ▶ Step 4/5: Uploading document...")
-            upload_body = {"files": [{"fileName": filename, "mimeType": "image/png", "fileSize": len(doc)}]}
-            data, status = self._request("POST", f"/verification/{self.vid}/step/docUpload", upload_body)
-            
-            if not data.get("documents"):
-                stats.record(self.org["name"], False)
-                return {"success": False, "error": "No upload URL"}
-            
-            upload_url = data["documents"][0].get("uploadUrl")
-            if not self._upload_s3(upload_url, doc):
-                stats.record(self.org["name"], False)
-                return {"success": False, "error": "Upload failed"}
-            
-            print("     ✅ Document uploaded!")
-            
-            # Step 5: Complete document upload (PastKing logic)
-            print("   ▶ Step 5/5: Completing upload...")
-            data, status = self._request("POST", f"/verification/{self.vid}/step/completeDocUpload")
-            print(f"     ✅ Upload completed: {data.get('currentStep', 'pending')}")
-            
-            stats.record(self.org["name"], True)
-            
-            return {
-                "success": True,
-                "message": "Verification submitted! Wait 24-48h for review.",
-                "student": f"{first} {last}",
-                "email": email,
-                "school": self.org["name"],
-                "redirectUrl": data.get("redirectUrl")
-            }
-            
-        except Exception as e:
-            if self.org:
-                stats.record(self.org["name"], False)
-            return {"success": False, "error": str(e)}
+            font = ImageFont.truetype("arial.ttf", 16)
+            font_bold = ImageFont.truetype("arialbd.ttf", 20)
+        except:
+            font = font_bold = ImageFont.load_default()
+        draw.text((190, 110), f"{first} {last}", fill=(0, 0, 0), font=font_bold)
+        buf = BytesIO()
+        img.save(buf, format="PNG")
+        return buf.getvalue()
+
+    def select_document_type():
+        return "transcript"
 
 
-# ============ MAIN ============
+# =====================================================================
+# MAIN ENTRY POINT
+# =====================================================================
+
 def main():
-    import argparse
-    parser = argparse.ArgumentParser(description="Google One (Gemini) Student Verification Tool")
+    parser = argparse.ArgumentParser(
+        description="Google One (Gemini) Student Verification Tool - PLATINUM EDITION"
+    )
     parser.add_argument("url", nargs="?", help="Verification URL")
     parser.add_argument("--proxy", help="Proxy server (host:port or http://user:pass@host:port)")
+    parser.add_argument("--captcha-api-key", help="2captcha API key for Cloudflare Turnstile solving")
+    parser.add_argument("--headed", action="store_true", help="Run Turnstile solver in headed browser")
+    parser.add_argument("--telegram", action="store_true", help="Run as Telegram bot")
+    parser.add_argument("--telegram-token", help="Telegram bot token")
+    parser.add_argument("--admin-ids", help="Comma-separated admin user IDs")
     args = parser.parse_args()
-    
+
+    # Telegram Bot Mode
+    if args.telegram:
+        if not HAS_TELEGRAM:
+            print("❌ telegram_bot.py not found - cannot run Telegram mode")
+            return
+        tg_token = args.telegram_token or os.getenv("TELEGRAM_BOT_TOKEN")
+        if not tg_token:
+            print("❌ Telegram bot token required. Use --telegram-token or TELEGRAM_BOT_TOKEN env var.")
+            return
+        admin_ids = [int(x) for x in args.admin_ids.split(",")] if args.admin_ids else None
+        telegram_bot.run_bot(tg_token)
+        return
+
+    # CLI Mode
     print()
     print("╔" + "═" * 56 + "╗")
-    print("║" + " 🤖 Google One (Gemini) Verification Tool".center(56) + "║")
-    print("║" + " SheerID Student Discount".center(56) + "║")
+    print("║" + " 🤖 SheerID Verification - PLATINUM".center(56) + "║")
+    print("║" + " Google One (Gemini) Student Discount".center(56) + "║")
     print("╚" + "═" * 56 + "╝")
     print()
-    
-    # Get URL
+
+    # US-ONLY warning
+    print("   " + "⚠" * 20)
+    print("   ⚠️  IMPORTANT (Jan 2026): Gemini verification is US-ONLY!")
+    print("   ⚠️  Requirements for success:")
+    print("   ⚠️  1. US residential proxy (datacenter IPs blocked)")
+    print("   ⚠️  2. curl_cffi installed (pip install curl_cffi)")
+    print("   ⚠️  3. US university selection (auto-selected)")
+    print("   " + "⚠" * 20)
+    print()
+
     if args.url:
         url = args.url
     else:
         url = input("   Enter verification URL: ").strip()
-    
+
     if not url or "sheerid.com" not in url:
         print("\n   ❌ Invalid URL. Must contain sheerid.com")
         return
-    
-    # Show proxy info
+
     if args.proxy:
         print(f"   🔒 Using proxy: {args.proxy}")
-    
-    print("\n   ⏳ Processing...")
-    
-    verifier = GeminiVerifier(url, proxy=args.proxy)
-    
-    # Check link first
-    check = verifier.check_link()
-    if not check.get("valid"):
-        print(f"\n   ❌ Link Error: {check.get('error')}")
-        return
-    
-    result = verifier.verify()
-    
-    print()
-    print("─" * 58)
-    if result.get("success"):
-        print("   🎉 SUCCESS!")
-        print(f"   👤 {result.get('student')}")
-        print(f"   📧 {result.get('email')}")
-        print(f"   🏫 {result.get('school')}")
-        print()
-        print("   ⏳ Wait 24-48 hours for manual review")
+
+    if args.captcha_api_key:
+        print(f"   🧩 CAPTCHA solving: enabled (2captcha)")
+    elif os.getenv("CAPTCHA_API_KEY"):
+        print(f"   🧩 CAPTCHA solving: enabled (env var)")
     else:
-        print(f"   ❌ FAILED: {result.get('error')}")
-    print("─" * 58)
-    
-    stats.print_stats()
+        print(f"   🧩 CAPTCHA solving: disabled (set --captcha-api-key or CAPTCHA_API_KEY)")
+
+    print("\n   ⏳ Processing...")
+
+    # Use SheerID API client
+    if HAS_API:
+        client = sheerid_api.SheerIDClient(proxy=args.proxy)
+        
+        verification_id, is_program = client.extract_verification_id_from_url(url)
+        if not verification_id:
+            print("\n   ❌ Cannot extract verification ID from URL")
+            return
+        
+        print(f"   🔑 Verification ID: {verification_id[:20]}...")
+        
+        # Deep bypass: force fresh session
+        new_vid = client.start_verification("67c8c14f5f17a83b745e3f82")
+        if new_vid:
+            verification_id = new_vid
+            print(f"   ✅ Fresh session created: {verification_id[:20]}...")
+        
+        # Warm session
+        anti_detect.warm_session(client.session, "67c8c14f5f17a83b745e3f82", verification_id)
+        
+        # Generate student profile
+        profile = student_generator.generate_student_profile()
+        first = profile["firstName"]
+        last = profile["lastName"]
+        email = profile["email"]
+        dob = profile["birthDate"]
+        org = profile["organization"]
+        
+        print(f"\n   🎓 Student: {first} {last}")
+        print(f"   📧 Email: {email}")
+        print(f"   🏫 School: {org['name']}")
+        print(f"   🎂 DOB: {dob}")
+        print(f"   🔑 ID: {verification_id[:20]}...")
+        
+        # Generate document
+        doc_type = doc_generator.select_document_type()
+        print(f"\n   ▶ Step 1/3: Generating {doc_type}...")
+        if doc_type == "transcript":
+            doc = doc_generator.generate_transcript(first, last, dob, org["name"])
+            filename = "transcript.jpg"
+        else:
+            doc = doc_generator.generate_student_id(first, last, org["name"])
+            filename = "student_id.jpg"
+        print(f"     📄 Size: {len(doc)/1024:.1f} KB")
+        
+        # Submit student info
+        print("   ▶ Step 2/3: Submitting student info...")
+        result = client.submit_student_info(verification_id, profile)
+        
+        current_step = result.get("currentStep") if isinstance(result, dict) else None
+        
+        # Handle Turnstile CAPTCHA
+        if result.get("status") == 400 or "invalidCaptchaToken" in str(result.get("errorIds", [])):
+            print("   🛡️  Cloudflare Turnstile detected...")
+            print("   ⚠️  Turnstile solving requires CAPTCHA API key or headed browser")
+            print(f"   📋 Error details: {result.get('errorIds', [])}")
+            return
+        
+        if current_step == "error":
+            print(f"   ❌ Error: {result.get('errorIds', [])}")
+            return
+        
+        print(f"     📍 Current step: {current_step}")
+        
+        # Skip SSO
+        if current_step in ["sso", "collectStudentPersonalInfo"]:
+            print("   ▶ Step 3/4: Skipping SSO...")
+            client.skip_sso(verification_id)
+        
+        # Upload document
+        print("   ▶ Step 4/5: Uploading document...")
+        upload_result = client.upload_document(verification_id, doc)
+        print(f"     📤 Upload result: {upload_result.get('status', 'unknown')}")
+        
+        # Check final status
+        print("   ▶ Step 5/5: Checking final status...")
+        final = client.check_status(verification_id)
+        
+        print()
+        print("─" * 58)
+        if final.get("status") == "SUCCESS":
+            print("   🎉 VERIFICATION SUCCESSFUL!")
+            print(f"   👤 {first} {last}")
+            print(f"   📧 {email}")
+            print(f"   🏫 {org['name']}")
+            if final.get("reward_code"):
+                print(f"   🎁 Reward Code: {final['reward_code']}")
+        elif final.get("status") == "TIMEOUT":
+            print("   ⏳ SUBMITTED FOR REVIEW (24-48 hours)")
+            print(f"   👤 {first} {last}")
+            print(f"   📧 {email}")
+        else:
+            print(f"   ❌ FAILED: {final.get('status', 'unknown')}")
+            print(f"   📋 Details: {final.get('reason', final.get('errors', []))}")
+        print("─" * 58)
+    else:
+        print("❌ sheerid_api.py not found - cannot run verification")
+        return
 
 
 if __name__ == "__main__":
