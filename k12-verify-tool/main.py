@@ -33,6 +33,25 @@ except ImportError:
 PROGRAM_ID = "68d47554aa292d20b9bec8f7"
 SHEERID_BASE_URL = "https://services.sheerid.com"
 
+# ============ BROWSER HEADERS ============
+HEADERS = {
+    "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/139.0.0.0 Safari/537.36",
+    "Accept": "application/json, text/plain, */*",
+    "Accept-Language": "en-US,en;q=0.9",
+    "Accept-Encoding": "gzip, deflate, br, zstd",
+    "Origin": "https://services.sheerid.com",
+    "Referer": "https://services.sheerid.com/",
+    "Sec-CH-UA": '"Not A(Brand";v="8", "Chromium";v="139", "Google Chrome";v="139"',
+    "Sec-CH-UA-Mobile": "?0",
+    "Sec-CH-UA-Platform": '"Linux"',
+    "Sec-Fetch-Dest": "empty",
+    "Sec-Fetch-Mode": "cors",
+    "Sec-Fetch-Site": "same-origin",
+    "Connection": "keep-alive",
+    "DNT": "1",
+    "Upgrade-Insecure-Requests": "1",
+}
+
 # ============ K12 SCHOOLS (from JS data - 50+ schools) ============
 # K12 Teacher verification is US-ONLY (High School teachers)
 # SheerID verifies against US K-12 school database
@@ -234,11 +253,12 @@ class K12Verifier:
         self.verification_id = self._parse_verification_id(verification_url)
         self.device_fingerprint = generate_fingerprint()
         
-        proxies = None
+        # Configure proxy if provided
+        proxy_url = None
         if proxy:
-            proxies = {"http://": proxy, "https://": proxy}
-            
-        self.client = httpx.Client(timeout=30.0, proxies=proxies)
+            proxy_url = proxy
+
+        self.client = httpx.Client(timeout=30.0, proxy=proxy_url, headers=HEADERS)
     
     def __del__(self):
         if hasattr(self, "client"):
@@ -250,9 +270,11 @@ class K12Verifier:
         return match.group(1) if match else None
     
     def _request(self, method: str, url: str, body: Dict = None) -> Tuple[Dict, int]:
-        headers = {"Content-Type": "application/json"}
+        req_headers = dict(HEADERS)
+        if body is not None:
+            req_headers["Content-Type"] = "application/json"
         try:
-            response = self.client.request(method=method, url=url, json=body, headers=headers)
+            response = self.client.request(method=method, url=url, json=body, headers=req_headers)
             try:
                 data = response.json()
             except:
@@ -263,8 +285,10 @@ class K12Verifier:
     
     def _upload_to_s3(self, upload_url: str, data: bytes, mime_type: str) -> bool:
         try:
-            response = self.client.put(upload_url, content=data, 
-                                       headers={"Content-Type": mime_type}, timeout=60.0)
+            req_headers = dict(HEADERS)
+            req_headers["Content-Type"] = mime_type
+            response = self.client.put(upload_url, content=data,
+                                       headers=req_headers, timeout=60.0)
             return 200 <= response.status_code < 300
         except Exception as e:
             print(f"   [ERROR] S3 upload failed: {e}")
